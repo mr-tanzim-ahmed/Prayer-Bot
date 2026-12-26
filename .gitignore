@@ -23,3 +23,8 @@ Prayer-Bot.code-workspace
 Thumbs.db
 *.swp
 *.swo
+
+# Thesis drafts, research plan, and writing skill
+/PrayerBot Thesis book/
+/THESIS_RESEARCH_PLAN.md
+/.github/skills/prayer-bot-thesis-writer/
