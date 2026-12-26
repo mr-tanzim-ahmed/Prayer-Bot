@@ -15,8 +15,9 @@ namespace VoiceManager {
 
     // Begin the adaptive Surah-selection listening window.
     void startListening();
+    void restartListening();
 
-    void enterSurahScreen();
+    void enterSurahScreen(uint32_t listenDelayMs = 0);
     void leaveSurahScreen();
 
     // Update state machine (recording -> processing -> playing)
@@ -47,6 +48,7 @@ namespace VoiceManager {
     // State queries
     bool isListening();
     bool isProcessing();
+    bool isCloudRequestBusy();
     bool isPlaying();
     bool hasError();
 

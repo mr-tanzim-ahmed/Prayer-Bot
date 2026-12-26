@@ -268,7 +268,7 @@ bool reconnect() {
     // Keep retries paced, but do not make a connected setup client prevent the
     // station interface from restoring the router connection.
     static unsigned long lastReconnectMs = 0;
-    constexpr unsigned long RECONNECT_RETRY_INTERVAL_MS = 60000UL;
+    constexpr unsigned long RECONNECT_RETRY_INTERVAL_MS = 10000UL;
     if (lastReconnectMs != 0 &&
         millis() - lastReconnectMs < RECONNECT_RETRY_INTERVAL_MS) {
         return false;

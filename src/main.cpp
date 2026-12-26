@@ -62,6 +62,7 @@ volatile bool   g_prayerRefreshing = false;
 volatile bool   g_weatherRefreshRequested = false;
 volatile bool   g_weatherRefreshing = false;
 volatile bool   g_ntpSyncRequested = false;
+volatile bool   g_backgroundNetworkBusy = false;
 volatile int8_t g_webScreenRequest = -1;
 volatile uint8_t g_webPomodoroRequest = 0;
 volatile uint8_t g_webDhikrRequest = 0;
@@ -89,6 +90,9 @@ void taskAudio(void* param);
 void taskVoice(void* param);
 
 namespace {
+    bool dashboardRestartPending = false;
+    unsigned long dashboardRestartAttemptMs = 0;
+
     bool publishPrayerData(const Settings& settings) {
         DailyPrayers prayers;
         NextPrayerInfo nextPrayer;
@@ -134,13 +138,24 @@ namespace {
 
     void changeScreen(SystemScreen screen, bool touchTriggered = false) {
         if (screen == g_currentScreen) return;
-        if (g_currentScreen == SYS_SCREEN_QURAN)
+        const bool leavingQuran = g_currentScreen == SYS_SCREEN_QURAN;
+        const bool enteringQuran = screen == SYS_SCREEN_QURAN;
+        if (leavingQuran) {
             VoiceManager::leaveSurahScreen();
+            if (!WebServerManager::isRunning()) {
+                dashboardRestartPending = true;
+                dashboardRestartAttemptMs = 0;
+            }
+        }
+        if (enteringQuran) {
+            dashboardRestartPending = false;
+            dashboardRestartAttemptMs = 0;
+            WebServerManager::stop();
+        }
         if (!touchTriggered) AzanManager::playScreenChangeBeep();
         g_currentScreen = screen;
         g_screenStartMs = millis();
-        if (screen == SYS_SCREEN_QURAN)
-            VoiceManager::enterSurahScreen();
+        if (enteringQuran) VoiceManager::enterSurahScreen(3000UL);
         if (screen == SYS_SCREEN_WEATHER && g_wifiConnected)
             g_weatherRefreshRequested = true;
         if (screen == SYS_SCREEN_PRAYER_FOCUS && g_wifiConnected)
@@ -260,14 +275,15 @@ void setup() {
         }
 
         // Start web server
-        WebServerManager::init(g_settings);
-        Serial.println("[MAIN] Web server started.");
+        if (WebServerManager::init(g_settings))
+            Serial.println("[MAIN] Web server started.");
     } else {
         Serial.println("[MAIN] WiFi not connected. Starting AP mode...");
         if (!WifiManager::isAPMode()) {
             WifiManager::startAP();
         }
-        WebServerManager::init(g_settings);
+        if (!WebServerManager::init(g_settings))
+            Logger::error("WEB", "Dashboard server could not be started.");
     }
 
     // 14. Draw initial screen
@@ -325,6 +341,17 @@ void taskDisplay(void* param) {
         // Handle button presses
         ButtonHandler::update();
         WebServerManager::processDashboardControl();
+        const unsigned long now = millis();
+        if (dashboardRestartPending && !VoiceManager::isCloudRequestBusy() &&
+            !g_backgroundNetworkBusy &&
+            (dashboardRestartAttemptMs == 0 ||
+             now - dashboardRestartAttemptMs >= 5000UL)) {
+            dashboardRestartAttemptMs = now;
+            if (WebServerManager::init(g_settings)) {
+                dashboardRestartPending = false;
+                dashboardRestartAttemptMs = 0;
+            }
+        }
         int8_t webScreenRequest = g_webScreenRequest;
         g_webScreenRequest = -1;
         if (webScreenRequest >= 0 && webScreenRequest < SYS_SCREEN_COUNT) {
@@ -426,14 +453,14 @@ void taskDisplay(void* param) {
         }
 
         // Refresh Qiblah more often so compass movement feels immediate.
-        const unsigned long now = millis();
+        const unsigned long screenNow = millis();
         if (g_currentScreen == SYS_SCREEN_QIBLA) {
             CompassManager::update();
         }
         const unsigned long screenUpdateInterval =
             g_currentScreen == SYS_SCREEN_QIBLA ? 30UL : 100UL;
-        if (now - lastScreenUpdateMs >= screenUpdateInterval) {
-            lastScreenUpdateMs = now;
+        if (screenNow - lastScreenUpdateMs >= screenUpdateInterval) {
+            lastScreenUpdateMs = screenNow;
             ScreenRouter::update(g_currentScreen);
         }
 
@@ -597,13 +624,18 @@ void taskScheduler(void* param) {
 // ============================================================
 
 void taskNetwork(void* param) {
-    unsigned long lastWeatherUpdate = 0;  // Force immediate first fetch
-    unsigned long lastPrayerFetch = 0;
-    unsigned long lastPrayerUpdate  = 0;
-    unsigned long lastNtpSync       = 0;
-    unsigned long lastCacheCleanup  = 0;
-    bool initialCacheCleanupPending = g_timesynced;
     bool networkServicesInitialized = g_wifiConnected;
+    const unsigned long taskStartedMs = millis();
+    unsigned long lastWeatherUpdate = networkServicesInitialized
+        ? taskStartedMs : 0;
+    unsigned long lastPrayerFetch = networkServicesInitialized
+        ? taskStartedMs : 0;
+    unsigned long lastPrayerUpdate = networkServicesInitialized
+        ? taskStartedMs : 0;
+    unsigned long lastNtpSync = networkServicesInitialized
+        ? taskStartedMs : 0;
+    unsigned long lastCacheCleanup = 0;
+    bool initialCacheCleanupPending = g_timesynced;
     bool wasWifiConnected = g_wifiConnected;
     Settings taskSettings = g_settings;
 
@@ -636,7 +668,20 @@ void taskNetwork(void* param) {
             ESP.restart();
         }
 
-        if (g_wifiConnected && WiFi.status() == WL_CONNECTED) {
+        const bool quranScreenActive =
+            g_currentScreen == SYS_SCREEN_QURAN ||
+            VoiceManager::isCloudRequestBusy();
+        static bool networkWorkWasDeferred = false;
+        if (quranScreenActive != networkWorkWasDeferred) {
+            networkWorkWasDeferred = quranScreenActive;
+            Serial.println(quranScreenActive
+                ? "[MAIN] Deferring background network and cache work for Quran/Gemini voice work."
+                : "[MAIN] Resuming background network and cache work.");
+        }
+
+        if (g_wifiConnected && WiFi.status() == WL_CONNECTED &&
+            !quranScreenActive) {
+            g_backgroundNetworkBusy = true;
             if (!networkServicesInitialized || wifiJustConnected) {
                 Serial.println(wifiJustConnected
                     ? "[MAIN] WiFi restored; synchronizing clock and cached data."
@@ -754,6 +799,7 @@ void taskNetwork(void* param) {
                     lastCacheCleanup = now;
                 }
             }
+            g_backgroundNetworkBusy = false;
         }
 
         vTaskDelay(pdMS_TO_TICKS(5000));

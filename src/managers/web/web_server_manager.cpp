@@ -43,6 +43,7 @@ extern bool g_prayerReady;
 namespace {
     AsyncWebServer* server = nullptr;
     bool serverRunning = false;
+    SemaphoreHandle_t serverLifecycleMutex = nullptr;
     Settings* settingsRef = nullptr;
     constexpr size_t MAX_REQUEST_BODY_BYTES = 2048;
     constexpr size_t MAX_DASHBOARD_AUDIO_BYTES = 256 * 1024;
@@ -59,6 +60,17 @@ namespace {
     };
 
     QueueHandle_t dashboardControlQueue = nullptr;
+
+    void releaseDashboardServer() {
+        serverRunning = false;
+        MDNS.end();
+        if (server) {
+            server->end();
+            delete server;
+            server = nullptr;
+        }
+        if (dashboardControlQueue) xQueueReset(dashboardControlQueue);
+    }
 
     void sendDashboard(AsyncWebServerRequest* request) {
         AsyncWebServerResponse* response = request->beginResponse_P(
@@ -372,13 +384,20 @@ extern volatile bool g_webAzanStartRequested;
 
 namespace WebServerManager {
 
-void init(Settings& settings) {
-    if (server) {
-        server->end();
-        delete server;
-        server = nullptr;
+bool init(Settings& settings) {
+    if (!serverLifecycleMutex) {
+        serverLifecycleMutex = xSemaphoreCreateMutex();
+        if (!serverLifecycleMutex) {
+            Serial.println("[WEB] Could not allocate the server lifecycle lock.");
+            return false;
+        }
     }
-    serverRunning = false;
+    if (xSemaphoreTake(serverLifecycleMutex, portMAX_DELAY) != pdTRUE) {
+        Serial.println("[WEB] Could not lock the server lifecycle.");
+        return false;
+    }
+
+    releaseDashboardServer();
 
     settingsRef = &settings;
     if (!dashboardControlQueue) {
@@ -392,7 +411,8 @@ void init(Settings& settings) {
     server = new (std::nothrow) AsyncWebServer(WEB_SERVER_PORT);
     if (!server) {
         Serial.println("[WEB] Could not allocate the HTTP server.");
-        return;
+        xSemaphoreGive(serverLifecycleMutex);
+        return false;
     }
 
     server->on("/", HTTP_GET, sendDashboard);
@@ -1350,6 +1370,12 @@ void init(Settings& settings) {
 
     server->begin();
     serverRunning = true;
+    Serial.printf("[WEB] Dashboard server started; internal RAM free %u B, "
+                  "largest block %u B.\n",
+                  static_cast<unsigned>(heap_caps_get_free_size(
+                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                  static_cast<unsigned>(heap_caps_get_largest_free_block(
+                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
     const bool mdnsStarted = WiFi.status() == WL_CONNECTED &&
                              MDNS.begin("prayer-bot");
     if (mdnsStarted) {
@@ -1361,6 +1387,8 @@ void init(Settings& settings) {
     }
 
     logDashboardAddresses();
+    xSemaphoreGive(serverLifecycleMutex);
+    return true;
 }
 
 void logDashboardAddresses() {
@@ -1369,7 +1397,14 @@ void logDashboardAddresses() {
 }
 
 void refreshNetworkInterfaces() {
-    if (!server || !serverRunning || !WifiManager::isConnected()) return;
+    if (!serverLifecycleMutex ||
+        xSemaphoreTake(serverLifecycleMutex, portMAX_DELAY) != pdTRUE) {
+        return;
+    }
+    if (!server || !serverRunning || !WifiManager::isConnected()) {
+        xSemaphoreGive(serverLifecycleMutex);
+        return;
+    }
 
     // AsyncWebServer listens on both AP and station interfaces; do not restart
     // it here, since that would briefly disconnect clients already on the AP.
@@ -1383,10 +1418,15 @@ void refreshNetworkInterfaces() {
         Serial.println("[WEB] Could not start mDNS after the router connection.");
     }
     logDashboardAddresses();
+    xSemaphoreGive(serverLifecycleMutex);
 }
 
 void processDashboardControl() {
     if (!dashboardControlQueue) return;
+    if (!serverRunning) {
+        xQueueReset(dashboardControlQueue);
+        return;
+    }
 
     DashboardControlCommand command{};
     if (xQueueReceive(dashboardControlQueue, &command, 0) != pdTRUE) return;
@@ -1399,14 +1439,28 @@ void processDashboardControl() {
 }
 
 void stop() {
-    if (server) {
-        server->end();
-        serverRunning = false;
+    if (!serverLifecycleMutex ||
+        xSemaphoreTake(serverLifecycleMutex, portMAX_DELAY) != pdTRUE) {
+        return;
     }
+    releaseDashboardServer();
+    Serial.printf("[WEB] Dashboard server released; internal RAM free %u B, "
+                  "largest block %u B.\n",
+                  static_cast<unsigned>(heap_caps_get_free_size(
+                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                  static_cast<unsigned>(heap_caps_get_largest_free_block(
+                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+    xSemaphoreGive(serverLifecycleMutex);
 }
 
 bool isRunning() {
-    return serverRunning;
+    if (!serverLifecycleMutex ||
+        xSemaphoreTake(serverLifecycleMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return false;
+    }
+    const bool running = serverRunning;
+    xSemaphoreGive(serverLifecycleMutex);
+    return running;
 }
 
 } // namespace WebServerManager

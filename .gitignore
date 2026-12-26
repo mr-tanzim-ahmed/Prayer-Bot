@@ -4,6 +4,7 @@
 # Local IDE configuration
 .vscode/
 Prayer-Bot.code-workspace
+/.github/
 
 # Runtime filesystem assets and generated/private certificates
 /data/*

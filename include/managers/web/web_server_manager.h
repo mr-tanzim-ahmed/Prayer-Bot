@@ -11,7 +11,7 @@
 
 namespace WebServerManager {
     // Start the web server
-    void init(Settings& settings);
+    bool init(Settings& settings);
 
     // Stop the web server
     void stop();

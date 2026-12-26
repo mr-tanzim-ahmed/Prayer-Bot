@@ -16,45 +16,29 @@
 
 extern VoiceState g_voiceState;
 extern volatile bool g_webAzanStartRequested;
+extern volatile bool g_backgroundNetworkBusy;
 
 namespace {
     constexpr size_t WAV_HEADER_BYTES = 44;
     constexpr uint32_t RECORDING_SAMPLE_RATE = MIC_SAMPLE_RATE / 2;
     constexpr uint32_t RECORDING_BYTES_PER_SECOND =
         RECORDING_SAMPLE_RATE * sizeof(int16_t);
-    constexpr uint8_t MAX_RECORD_SECONDS = MIC_RECORD_SECONDS;
-    constexpr uint8_t EIGHT_SECOND_RECORD_SECONDS = 8;
-    constexpr uint8_t SIX_SECOND_RECORD_SECONDS = 6;
-    constexpr uint8_t FIVE_SECOND_RECORD_SECONDS = 5;
-    constexpr uint8_t FOUR_SECOND_RECORD_SECONDS = 4;
-    constexpr uint8_t THREE_SECOND_RECORD_SECONDS = 3;
-    constexpr uint8_t TWO_SECOND_RECORD_SECONDS = 2;
-    constexpr uint8_t ONE_SECOND_RECORD_SECONDS = 1;
+    constexpr uint32_t STORED_BYTES_PER_SECOND = RECORDING_SAMPLE_RATE;
+    constexpr uint8_t MAX_RECORD_SECONDS =
+        MIC_RECORD_SECONDS < 5 ? MIC_RECORD_SECONDS : 5;
     constexpr uint8_t MIN_RECORD_SECONDS = 2;
     constexpr size_t RECORDING_CAPACITY =
-        RECORDING_SAMPLE_RATE * MAX_RECORD_SECONDS * sizeof(int16_t);
-    constexpr size_t SHORT_RECORDING_CAPACITY =
-        RECORDING_SAMPLE_RATE * EIGHT_SECOND_RECORD_SECONDS * sizeof(int16_t);
-    constexpr size_t SIX_SECOND_RECORDING_CAPACITY =
-        RECORDING_SAMPLE_RATE * SIX_SECOND_RECORD_SECONDS * sizeof(int16_t);
-    constexpr size_t FIVE_SECOND_RECORDING_CAPACITY =
-        RECORDING_SAMPLE_RATE * FIVE_SECOND_RECORD_SECONDS * sizeof(int16_t);
-    constexpr size_t FOUR_SECOND_RECORDING_CAPACITY =
-        RECORDING_SAMPLE_RATE * FOUR_SECOND_RECORD_SECONDS * sizeof(int16_t);
-    constexpr size_t THREE_SECOND_RECORDING_CAPACITY =
-        RECORDING_SAMPLE_RATE * THREE_SECOND_RECORD_SECONDS * sizeof(int16_t);
-    constexpr size_t TWO_SECOND_RECORDING_CAPACITY =
-        RECORDING_SAMPLE_RATE * TWO_SECOND_RECORD_SECONDS * sizeof(int16_t);
-    constexpr size_t ONE_SECOND_RECORDING_CAPACITY =
-        RECORDING_SAMPLE_RATE * ONE_SECOND_RECORD_SECONDS * sizeof(int16_t);
+        STORED_BYTES_PER_SECOND * MAX_RECORD_SECONDS;
+    constexpr size_t TLS_HEADROOM_BYTES = 48 * 1024;
+    constexpr size_t MIN_TLS_HEADROOM_BYTES = 40 * 1024;
+    static_assert(MAX_RECORD_SECONDS >= MIN_RECORD_SECONDS,
+                  "Microphone recording must allow at least 2 seconds");
     constexpr unsigned long RECORDING_BUFFER_RETRY_MS = 5000UL;
-    constexpr size_t BASE64_INPUT_CHUNK_BYTES = 3072;
+    constexpr size_t BASE64_INPUT_CHUNK_BYTES = 1536;
     constexpr size_t MAX_DASHBOARD_AUDIO_BYTES = 256 * 1024;
     constexpr size_t MAX_GEMINI_RESPONSE_BYTES = 400 * 1024;
     constexpr size_t MAX_INTERNAL_DASHBOARD_AUDIO_BYTES = 64 * 1024;
     constexpr size_t MIN_INTERNAL_AUDIO_HEADROOM_BYTES = 32 * 1024;
-    constexpr size_t REDUCED_RECORDING_HEADROOM_BYTES = 24 * 1024;
-    constexpr size_t MIN_RECORDING_HEADROOM_BYTES = 16 * 1024;
     constexpr size_t MAX_SPOKEN_TRANSCRIPT_LENGTH = 120;
     constexpr uint8_t GEMINI_AZAN_INTENT = TOTAL_SURAHS + 1;
     constexpr char GEMINI_MODEL[] = "gemini-3.8-flash";
@@ -115,6 +99,8 @@ namespace {
     bool decimationHasPreviousSample = false;
     size_t capturedBytes = 0;
     unsigned long recordingStartedMs = 0;
+    unsigned long surahScreenEnteredMs = 0;
+    uint32_t surahScreenListenDelayMs = 0;
     unsigned long lastMicReadErrorLogMs = 0;
     char statusText[40] = "Ready";
     portMUX_TYPE dashboardRecognitionMux = portMUX_INITIALIZER_UNLOCKED;
@@ -162,12 +148,21 @@ namespace {
 
     uint8_t* allocateAudioBuffer(size_t length,
                                   size_t minimumInternalHeadroom) {
-        uint8_t* buffer = static_cast<uint8_t*>(
-            heap_caps_malloc(length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (buffer) return buffer;
-
         constexpr uint32_t internalMemoryCaps =
             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        uint8_t* buffer = static_cast<uint8_t*>(
+            heap_caps_malloc(length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (buffer) {
+            if (heap_caps_get_free_size(internalMemoryCaps) >=
+                    minimumInternalHeadroom &&
+                heap_caps_get_largest_free_block(internalMemoryCaps) >=
+                    minimumInternalHeadroom) {
+                return buffer;
+            }
+            heap_caps_free(buffer);
+            return nullptr;
+        }
+
         const size_t freeBytes = heap_caps_get_free_size(internalMemoryCaps);
         const size_t largestBlock =
             heap_caps_get_largest_free_block(internalMemoryCaps);
@@ -175,8 +170,17 @@ namespace {
             freeBytes - length < minimumInternalHeadroom) {
             return nullptr;
         }
-        return static_cast<uint8_t*>(
+        buffer = static_cast<uint8_t*>(
             heap_caps_malloc(length, internalMemoryCaps));
+        if (buffer &&
+            (heap_caps_get_free_size(internalMemoryCaps) <
+                 minimumInternalHeadroom ||
+             heap_caps_get_largest_free_block(internalMemoryCaps) <
+                 minimumInternalHeadroom)) {
+            heap_caps_free(buffer);
+            return nullptr;
+        }
+        return buffer;
     }
 
     bool allocateRecordingBuffer() {
@@ -185,100 +189,67 @@ namespace {
         recordingBufferAllocationAttempted = true;
         recordingBufferLastAttemptMs = millis();
 
-        activeRecordingCapacity = RECORDING_CAPACITY;
-        recordingBuffer = allocateAudioBuffer(
-            activeRecordingCapacity + WAV_HEADER_BYTES,
-            MIN_INTERNAL_AUDIO_HEADROOM_BYTES);
-        if (recordingBuffer) return true;
-
-        activeRecordingCapacity = SHORT_RECORDING_CAPACITY;
-        recordingBuffer = allocateAudioBuffer(
-            activeRecordingCapacity + WAV_HEADER_BYTES,
-            MIN_INTERNAL_AUDIO_HEADROOM_BYTES);
-        if (recordingBuffer) {
-            Serial.println(
-                "[VOICE] Using an 8-second microphone buffer because "
-                "the 10-second buffer could not be allocated.");
-            return true;
-        }
-
-        activeRecordingCapacity = SIX_SECOND_RECORDING_CAPACITY;
-        recordingBuffer = allocateAudioBuffer(
-            activeRecordingCapacity + WAV_HEADER_BYTES,
-            MIN_INTERNAL_AUDIO_HEADROOM_BYTES);
-        if (recordingBuffer) {
-            Serial.println(
-                "[VOICE] Using a 6-second microphone buffer because "
-                "the longer buffers could not be allocated.");
-            return true;
-        }
-
-        activeRecordingCapacity = FIVE_SECOND_RECORDING_CAPACITY;
-        recordingBuffer = allocateAudioBuffer(
-            activeRecordingCapacity + WAV_HEADER_BYTES,
-            MIN_INTERNAL_AUDIO_HEADROOM_BYTES);
-        if (recordingBuffer) {
-            Serial.println(
-                "[VOICE] Using a 5-second microphone buffer because "
-                "the longer buffers could not be allocated.");
-            return true;
-        }
-
-        activeRecordingCapacity = FOUR_SECOND_RECORDING_CAPACITY;
-        recordingBuffer = allocateAudioBuffer(
-            activeRecordingCapacity + WAV_HEADER_BYTES,
-            MIN_INTERNAL_AUDIO_HEADROOM_BYTES);
-        if (recordingBuffer) {
-            Serial.println(
-                "[VOICE] Using a 4-second microphone buffer because "
-                "the longer buffers could not be allocated.");
-            return true;
-        }
-
-        activeRecordingCapacity = THREE_SECOND_RECORDING_CAPACITY;
-        recordingBuffer = allocateAudioBuffer(
-            activeRecordingCapacity + WAV_HEADER_BYTES,
-            MIN_INTERNAL_AUDIO_HEADROOM_BYTES);
-        if (recordingBuffer) {
-            Serial.println(
-                "[VOICE] Using a 3-second microphone buffer because "
-                "the longer buffers could not be allocated.");
-            return true;
-        }
-
-        activeRecordingCapacity = TWO_SECOND_RECORDING_CAPACITY;
-        recordingBuffer = allocateAudioBuffer(
-            activeRecordingCapacity + WAV_HEADER_BYTES,
-            REDUCED_RECORDING_HEADROOM_BYTES);
-        if (recordingBuffer) {
-            Serial.println(
-                "[VOICE] Using a 2-second microphone buffer because "
-                "the longer buffers could not be allocated.");
-            return true;
-        }
-
-        activeRecordingCapacity = ONE_SECOND_RECORDING_CAPACITY;
-        recordingBuffer = allocateAudioBuffer(
-            activeRecordingCapacity + WAV_HEADER_BYTES,
-            MIN_RECORDING_HEADROOM_BYTES);
-        if (recordingBuffer) {
-            Serial.println(
-                "[VOICE] Using a 1-second microphone buffer because "
-                "the longer buffers could not be allocated.");
-            return true;
+        for (uint8_t seconds = MAX_RECORD_SECONDS;
+             seconds >= MIN_RECORD_SECONDS; --seconds) {
+            activeRecordingCapacity = STORED_BYTES_PER_SECOND * seconds;
+            const size_t headroom = seconds > MIN_RECORD_SECONDS
+                ? TLS_HEADROOM_BYTES : MIN_TLS_HEADROOM_BYTES;
+            recordingBuffer = allocateAudioBuffer(activeRecordingCapacity,
+                                                  headroom);
+            if (recordingBuffer) {
+                Serial.printf("[VOICE] Using a %u-second mu-law mic buffer "
+                              "(%u B); internal free %u B, largest block %u B.\n",
+                              seconds,
+                              static_cast<unsigned>(activeRecordingCapacity),
+                              static_cast<unsigned>(heap_caps_get_free_size(
+                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                              static_cast<unsigned>(heap_caps_get_largest_free_block(
+                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+                return true;
+            }
         }
 
         Serial.printf(
-            "[VOICE] Audio allocation failed: minimum recording needs "
-            "%u bytes with at least %u bytes of internal RAM left free; "
-            "internal free %u bytes, largest block %u bytes.\n",
-            static_cast<unsigned>(ONE_SECOND_RECORDING_CAPACITY + WAV_HEADER_BYTES),
-            static_cast<unsigned>(MIN_RECORDING_HEADROOM_BYTES),
+            "[VOICE] Audio allocation failed: a %u-second recording needs "
+            "%u bytes plus %u bytes left free for HTTPS; internal free %u bytes, "
+            "largest block %u bytes.\n",
+            MIN_RECORD_SECONDS,
+            static_cast<unsigned>(STORED_BYTES_PER_SECOND * MIN_RECORD_SECONDS),
+            static_cast<unsigned>(MIN_TLS_HEADROOM_BYTES),
             static_cast<unsigned>(heap_caps_get_free_size(
                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
             static_cast<unsigned>(heap_caps_get_largest_free_block(
                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
         return false;
+    }
+
+    uint8_t linearToMulaw(int16_t pcm) {
+        constexpr int BIAS = 0x84;
+        constexpr int CLIP = 32635;
+        int sign = 0;
+        int magnitude = pcm;
+        if (magnitude < 0) {
+            sign = 0x80;
+            magnitude = -magnitude;
+        }
+        if (magnitude > CLIP) magnitude = CLIP;
+        magnitude += BIAS;
+        int exponent = 7;
+        for (int mask = 0x4000; (magnitude & mask) == 0 && exponent > 0;
+             mask >>= 1) {
+            --exponent;
+        }
+        const int mantissa = (magnitude >> (exponent + 3)) & 0x0F;
+        return static_cast<uint8_t>(~(sign | (exponent << 4) | mantissa));
+    }
+
+    int16_t mulawToLinear(uint8_t code) {
+        code = static_cast<uint8_t>(~code);
+        const int sign = code & 0x80;
+        const int exponent = (code >> 4) & 0x07;
+        const int mantissa = code & 0x0F;
+        const int magnitude = (((mantissa << 3) + 0x84) << exponent) - 0x84;
+        return static_cast<int16_t>(sign ? -magnitude : magnitude);
     }
 
     void setStatus(const char* status) {
@@ -321,6 +292,16 @@ namespace {
         writeLe16(buffer, 34, 16);
         memcpy(buffer + 36, "data", 4);
         writeLe32(buffer, 40, static_cast<uint32_t>(pcmBytes));
+    }
+
+    void logGeminiMemory(const char* requestType) {
+        Serial.printf("[VOICE] Before Gemini %s: internal free %u B, "
+                      "largest block %u B.\n",
+                      requestType,
+                      static_cast<unsigned>(heap_caps_get_free_size(
+                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                      static_cast<unsigned>(heap_caps_get_largest_free_block(
+                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
     }
 
     bool writeAll(WiFiClientSecure& client, const uint8_t* data, size_t length) {
@@ -587,6 +568,7 @@ namespace {
             return false;
         }
 
+        logGeminiMemory("transcript request");
         WiFiClientSecure client;
         configureHttpsClient(client);
         client.setTimeout(15000);
@@ -611,12 +593,42 @@ namespace {
         return readGeminiInteractionResponse(client, surahNumber);
     }
 
-    bool recognizeAudio(const char* apiKey, uint8_t* audioData,
-                        size_t audioLength, const char* mimeType,
-                        const char* language,
-                        uint8_t& surahNumber) {
-        AudioBufferOwner audioOwner(audioData);
-        if (!apiKey || !apiKey[0] || !audioData || !audioLength ||
+    using AudioReader = void (*)(void* context, size_t offset,
+                                 uint8_t* output, size_t length);
+
+    void readPlainBuffer(void* context, size_t offset, uint8_t* output,
+                         size_t length) {
+        memcpy(output, static_cast<const uint8_t*>(context) + offset, length);
+    }
+
+    struct MulawWavSource {
+        const uint8_t* samples;
+        uint8_t header[WAV_HEADER_BYTES];
+    };
+
+    void readMulawAsWav(void* context, size_t offset, uint8_t* output,
+                        size_t length) {
+        const MulawWavSource* source = static_cast<const MulawWavSource*>(context);
+        for (size_t i = 0; i < length; ++i) {
+            const size_t position = offset + i;
+            if (position < WAV_HEADER_BYTES) {
+                output[i] = source->header[position];
+                continue;
+            }
+            const size_t pcmByte = position - WAV_HEADER_BYTES;
+            const int16_t sample = mulawToLinear(source->samples[pcmByte / 2]);
+            output[i] = (pcmByte & 1)
+                ? static_cast<uint8_t>(static_cast<uint16_t>(sample) >> 8)
+                : static_cast<uint8_t>(sample & 0xFF);
+        }
+    }
+
+    bool sendAudioToGemini(const char* apiKey, AudioReader reader,
+                           void* readerContext, size_t audioLength,
+                           const char* mimeType, const char* language,
+                           AudioBufferOwner* releaseBeforeResponse,
+                           uint8_t& surahNumber) {
+        if (!apiKey || !apiKey[0] || !reader || !audioLength ||
             !mimeType || !mimeType[0] ||
             WiFi.status() != WL_CONNECTED) {
             return false;
@@ -647,11 +659,13 @@ namespace {
         const size_t bodyLength = prefix.length() +
                                   encodedLength + (sizeof(suffix) - 1);
 
+        logGeminiMemory("audio request");
         WiFiClientSecure client;
         configureHttpsClient(client);
         client.setTimeout(15000);
         if (!client.connect("generativelanguage.googleapis.com", 443, 15000)) {
-            Serial.println("[VOICE] Gemini connection failed.");
+            Serial.println("[VOICE] Gemini connection failed (often caused by "
+                           "insufficient internal RAM for HTTPS).");
             return false;
         }
 
@@ -669,20 +683,20 @@ namespace {
             client.stop();
             return false;
         }
+        prefix = String();
 
-        uint8_t encoded[4097];
+        static uint8_t raw[BASE64_INPUT_CHUNK_BYTES];
+        static uint8_t encoded[(BASE64_INPUT_CHUNK_BYTES / 3) * 4 + 1];
         size_t offset = 0;
         while (offset < audioLength) {
             size_t inputLength = audioLength - offset;
-            if (inputLength > BASE64_INPUT_CHUNK_BYTES)
-                inputLength = BASE64_INPUT_CHUNK_BYTES;
-            if (offset + inputLength < audioLength)
-                inputLength -= inputLength % 3;
+            if (inputLength > sizeof(raw)) inputLength = sizeof(raw);
+            reader(readerContext, offset, raw, inputLength);
 
             size_t outputLength = 0;
             const int result = mbedtls_base64_encode(
                 encoded, sizeof(encoded), &outputLength,
-                audioData + offset, inputLength);
+                raw, inputLength);
             if (result != 0 ||
                 !writeAll(client, encoded, outputLength)) {
                 Serial.println("[VOICE] Could not stream microphone audio to Gemini.");
@@ -699,8 +713,32 @@ namespace {
             return false;
         }
 
-        audioOwner.reset();
+        if (releaseBeforeResponse) releaseBeforeResponse->reset();
         return readGeminiInteractionResponse(client, surahNumber);
+    }
+
+    bool recognizeAudio(const char* apiKey, uint8_t* audioData,
+                        size_t audioLength, const char* mimeType,
+                        const char* language,
+                        uint8_t& surahNumber) {
+        AudioBufferOwner audioOwner(audioData);
+        if (!audioData) return false;
+        return sendAudioToGemini(apiKey, readPlainBuffer, audioData,
+                                 audioLength, mimeType, language,
+                                 &audioOwner, surahNumber);
+    }
+
+    bool recognizeMicRecording(const char* apiKey, uint8_t* mulaw,
+                               size_t sampleCount, uint8_t& surahNumber) {
+        AudioBufferOwner audioOwner(mulaw);
+        if (!mulaw || sampleCount == 0) return false;
+        MulawWavSource source;
+        source.samples = mulaw;
+        makeWavHeader(source.header, sampleCount * sizeof(int16_t));
+        return sendAudioToGemini(apiKey, readMulawAsWav, &source,
+                                 WAV_HEADER_BYTES + sampleCount * sizeof(int16_t),
+                                 "audio/wav", "auto", &audioOwner,
+                                 surahNumber);
     }
 
     bool createGeminiLiveToken(const char* apiKey, char* token,
@@ -752,6 +790,7 @@ namespace {
             return false;
         }
 
+        logGeminiMemory("Live token request");
         WiFiClientSecure tlsClient;
         configureHttpsClient(tlsClient);
         HTTPClient http;
@@ -790,22 +829,20 @@ namespace {
         return true;
     }
 
-    bool hasSpeechEnergy(const uint8_t* pcm, size_t length, double& rms) {
+    bool hasSpeechEnergy(const uint8_t* mulaw, size_t sampleCount, double& rms) {
         rms = 0;
-        if (!pcm || length < sizeof(int16_t) * 10) return false;
-        const int16_t* samples = reinterpret_cast<const int16_t*>(pcm);
-        const size_t sampleCount = length / sizeof(int16_t);
+        if (!mulaw || sampleCount < 10) return false;
         int64_t sampleSum = 0;
         for (size_t i = 0; i < sampleCount; ++i)
-            sampleSum += samples[i];
+            sampleSum += mulawToLinear(mulaw[i]);
         const double mean = static_cast<double>(sampleSum) / sampleCount;
 
-        uint64_t sumSquares = 0;
+        double sumSquares = 0;
         for (size_t i = 0; i < sampleCount; ++i) {
-            const double sample = samples[i] - mean;
-            sumSquares += static_cast<uint64_t>(sample * sample);
+            const double sample = mulawToLinear(mulaw[i]) - mean;
+            sumSquares += sample * sample;
         }
-        rms = sqrt(static_cast<double>(sumSquares) / sampleCount);
+        rms = sqrt(sumSquares / sampleCount);
         return rms > 25.0;
     }
 
@@ -870,11 +907,32 @@ void startListening() {
     enterSurahScreen();
 }
 
-void enterSurahScreen() {
+void restartListening() {
+    if (!surahScreenActive || WiFi.status() != WL_CONNECTED) return;
+    if (recognitionInProgress) {
+        setStatus("Dashboard paused; finishing recognition");
+        return;
+    }
+
+    ++screenGeneration;
+    pendingGeneration = screenGeneration;
+    surahScreenEnteredMs = millis();
+    surahScreenListenDelayMs = 0;
+    cancelRequested = false;
+    recognitionPending = false;
+    recording = false;
+    listenRequested = true;
+    freeRecording();
+    setStatus("Voice focus active; say a Surah");
+}
+
+void enterSurahScreen(uint32_t listenDelayMs) {
     surahScreenActive = true;
     surahScreenVoiceSelectionEnabled = false;
     recognizedPlaybackPending = false;
     lastSelectionVoiceRecognized = false;
+    surahScreenEnteredMs = millis();
+    surahScreenListenDelayMs = listenDelayMs;
     if (WiFi.status() != WL_CONNECTED) {
         listenRequested = false;
         cancelRequested = false;
@@ -888,45 +946,17 @@ void enterSurahScreen() {
         return;
     }
     surahScreenVoiceSelectionEnabled = true;
-    portENTER_CRITICAL(&dashboardRecognitionMux);
-    const bool dashboardWorkQueuedOrRunning =
-        dashboardRecognitionQueued || dashboardAudioQueued ||
-        dashboardRecognitionRunning || dashboardLiveTokenQueued ||
-        dashboardLiveTokenRunning;
-    portEXIT_CRITICAL(&dashboardRecognitionMux);
-    if (dashboardWorkQueuedOrRunning) {
-        listenRequested = true;
-        setStatus("Preparing voice selection");
-        return;
-    }
-    if (!allocateRecordingBuffer()) {
-        listenRequested = false;
-        setStatus("Low RAM; retrying shortly");
-        ::g_voiceState = VOICE_ERROR;
-        return;
-    }
-    if (!micInitialized) init();
-    if (!micInitialized) {
-        freeRecording();
-        listenRequested = false;
-        cancelRequested = false;
-        setStatus("Microphone unavailable");
-        ::g_voiceState = VOICE_ERROR;
-        Serial.printf("[VOICE] Cannot record: microphone is not initialized (%s).\n",
-                      esp_err_to_name(micInitError));
-        return;
-    }
     listenRequested = true;
     recognitionPending = false;
     cancelRequested = false;
-    setStatus("Listening - say or select a Surah");
+    setStatus("Preparing voice selection");
     ++screenGeneration;
-    cancelRequested = false;
 }
 
 void leaveSurahScreen() {
     surahScreenActive = false;
     surahScreenVoiceSelectionEnabled = false;
+    surahScreenListenDelayMs = 0;
     recognizedPlaybackPending = false;
     ++screenGeneration;
     listenRequested = false;
@@ -961,22 +991,27 @@ void update(VoiceState& state) {
         freeRecording();
     }
 
-    if (listenRequested && !recognitionInProgress) {
+    const bool listenDelayElapsed =
+        millis() - surahScreenEnteredMs >= surahScreenListenDelayMs;
+    if (listenRequested && !recognitionInProgress && listenDelayElapsed) {
         if (dashboardRecognitionBusy) return;
+        if (g_backgroundNetworkBusy) return;
 
         listenRequested = false;
-        if (!allocateRecordingBuffer()) {
-            setStatus("Low RAM; retrying shortly");
-            state = VOICE_ERROR;
-            return;
-        }
         if (!micInitialized) init();
         if (!micInitialized) {
             freeRecording();
+            recordingBufferAllocationAttempted = true;
+            recordingBufferLastAttemptMs = millis();
             setStatus("Microphone unavailable");
             state = VOICE_ERROR;
             Serial.printf("[VOICE] Cannot record: microphone is not initialized (%s).\n",
                           esp_err_to_name(micInitError));
+            return;
+        }
+        if (!allocateRecordingBuffer()) {
+            setStatus("Low RAM; retrying automatically");
+            state = VOICE_ERROR;
             return;
         }
         recording = true;
@@ -998,8 +1033,7 @@ void update(VoiceState& state) {
             size_t availableBytes = 0;
             const size_t remaining =
                 activeRecordingCapacity - capturedBytes;
-            const size_t outputSamplesRemaining =
-                remaining / sizeof(int16_t);
+            const size_t outputSamplesRemaining = remaining;
             const size_t requestedSamples = min(
                 sizeof(microphoneSamples) / sizeof(microphoneSamples[0]),
                 outputSamplesRemaining * 2);
@@ -1022,8 +1056,7 @@ void update(VoiceState& state) {
 
             const size_t sampleCount = min(
                 availableBytes / sizeof(int32_t), requestedSamples);
-            int16_t* outputSamples = reinterpret_cast<int16_t*>(
-                recordingBuffer + capturedBytes);
+            uint8_t* outputSamples = recordingBuffer + capturedBytes;
             size_t outputSampleCount = 0;
             for (size_t i = 0; i < sampleCount; ++i) {
                 const int16_t sample =
@@ -1033,17 +1066,17 @@ void update(VoiceState& state) {
                     decimationHasPreviousSample = true;
                     continue;
                 }
-                outputSamples[outputSampleCount++] =
+                outputSamples[outputSampleCount++] = linearToMulaw(
                     static_cast<int16_t>(
                         (static_cast<int32_t>(decimationPreviousSample) +
-                         sample) / 2);
+                         sample) / 2));
                 decimationHasPreviousSample = false;
             }
-            capturedBytes += outputSampleCount * sizeof(int16_t);
+            capturedBytes += outputSampleCount;
         }
 
         const uint32_t recordingDurationMs = static_cast<uint32_t>(
-            activeRecordingCapacity / RECORDING_BYTES_PER_SECOND * 1000UL);
+            activeRecordingCapacity / STORED_BYTES_PER_SECOND * 1000UL);
         if (millis() - recordingStartedMs >= recordingDurationMs) {
             recording = false;
             recognitionPending = true;
@@ -1060,7 +1093,8 @@ void update(VoiceState& state) {
         setStatus("Recitation finished");
     }
 
-    if (surahScreenVoiceSelectionEnabled && !recordingBuffer &&
+    if (surahScreenVoiceSelectionEnabled && listenDelayElapsed &&
+        !recordingBuffer &&
         !recording && !listenRequested && !recognitionPending &&
         !recognitionInProgress && !playRequested &&
         !recognizedPlaybackPending && !AzanManager::isQuranPending() &&
@@ -1076,12 +1110,16 @@ void update(VoiceState& state) {
         portEXIT_CRITICAL(&dashboardRecognitionMux);
         if (!dashboardWorkQueuedOrRunning) {
             recordingBufferAllocationAttempted = false;
-            if (allocateRecordingBuffer()) {
+            if (!micInitialized) init();
+            if (micInitialized && allocateRecordingBuffer()) {
                 listenRequested = true;
                 cancelRequested = false;
                 ++screenGeneration;
                 setStatus("Listening - say or select a Surah");
                 state = VOICE_IDLE;
+            } else if (!micInitialized) {
+                recordingBufferAllocationAttempted = true;
+                recordingBufferLastAttemptMs = millis();
             }
         }
     }
@@ -1255,16 +1293,11 @@ void processPending(const Settings& settings) {
         uint8_t recognizedSurah = 0;
         const char* apiKey = settings.geminiApiKey;
         if (hasSpeech && apiKey[0]) {
-            if (capturedBytes & 1) --capturedBytes;
-            memmove(recordingBuffer + WAV_HEADER_BYTES,
-                    recordingBuffer, capturedBytes);
-            makeWavHeader(recordingBuffer, capturedBytes);
-            const size_t wavLength = capturedBytes + WAV_HEADER_BYTES;
             uint8_t* audioToRecognize = recordingBuffer;
+            const size_t sampleCount = capturedBytes;
             recordingBuffer = nullptr;
-            if (recognizeAudio(apiKey, audioToRecognize,
-                               wavLength, "audio/wav", "auto",
-                               recognizedSurah) &&
+            if (recognizeMicRecording(apiKey, audioToRecognize, sampleCount,
+                                      recognizedSurah) &&
                 surahScreenActive && !cancelRequested &&
                 requestGeneration == screenGeneration) {
                 if (recognizedSurah >= 1 &&
@@ -1349,6 +1382,17 @@ bool isListening() {
 
 bool isProcessing() {
     return recognitionPending || recognitionInProgress;
+}
+
+bool isCloudRequestBusy() {
+    if (recognitionPending || recognitionInProgress) return true;
+
+    portENTER_CRITICAL(&dashboardRecognitionMux);
+    const bool busy = dashboardRecognitionQueued || dashboardAudioQueued ||
+        dashboardRecognitionRunning || dashboardLiveTokenQueued ||
+        dashboardLiveTokenRunning;
+    portEXIT_CRITICAL(&dashboardRecognitionMux);
+    return busy;
 }
 
 bool isPlaying() {

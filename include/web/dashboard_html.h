@@ -2583,8 +2583,8 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
     if (!Number.isInteger(requestId) || requestId < 1) {
       throw new Error('Device did not return a valid Gemini recognition ID.');
     }
-    for (let attempt = 0; attempt < 60; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 250));
+    for (let attempt = 0; attempt < 120; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 500));
       const result = await api(`/api/quran/recognize?id=${encodeURIComponent(requestId)}`);
       if (result.status === 'done' && result.intent === 'azan') return { intent: 'azan' };
       if (result.status === 'done' && result.intent === 'surah' &&
